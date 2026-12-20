@@ -1,0 +1,1057 @@
+import asyncio
+import os
+import random
+import re
+import time
+
+import aiohttp
+import discord
+from discord.ext import commands
+import wavelink
+import config
+
+
+states = {}
+
+SPOTIFY_URL_RE = re.compile(
+    r"https?://open\.spotify\.com/(?:intl-[a-z-]+/)?(track|playlist|album)/([A-Za-z0-9]+)"
+)
+YOUTUBE_URL_RE = re.compile(
+    r"https?://(?:www\.|m\.|music\.)?(?:youtube\.com|youtu\.be)/",
+    re.IGNORECASE,
+)
+
+
+class PendingTrack:
+    """Lightweight queued item resolved to a wavelink.Playable right before playback."""
+
+    def __init__(self, title, author, search_query, uri=None, length=0, artwork_url=None, source_name="spotify"):
+        self.title = title
+        self.author = author
+        self.search_query = search_query
+        self.uri = uri
+        self.length = length
+        self.artwork_url = artwork_url
+        self.source_name = source_name
+        self.identifier = None
+
+
+class SpotifyResolver:
+    def __init__(self):
+        self._token = None
+        self._expires_at = 0.0
+        self._lock = asyncio.Lock()
+
+    @property
+    def enabled(self) -> bool:
+        cid = str(getattr(config, "SPOTIFY_CLIENT_ID", "") or os.getenv("SPOTIFY_CLIENT_ID", "") or "").strip()
+        sec = str(getattr(config, "SPOTIFY_CLIENT_SECRET", "") or os.getenv("SPOTIFY_CLIENT_SECRET", "") or "").strip()
+        return bool(cid and sec)
+
+    async def _get_token(self, session: aiohttp.ClientSession):
+        if not self.enabled:
+            return None
+        now = time.monotonic()
+        if self._token and now < self._expires_at - 30:
+            return self._token
+
+        async with self._lock:
+            now = time.monotonic()
+            if self._token and now < self._expires_at - 30:
+                return self._token
+
+            client_id = str(getattr(config, "SPOTIFY_CLIENT_ID", "") or os.getenv("SPOTIFY_CLIENT_ID", "")).strip()
+            client_secret = str(getattr(config, "SPOTIFY_CLIENT_SECRET", "") or os.getenv("SPOTIFY_CLIENT_SECRET", "")).strip()
+            auth = aiohttp.BasicAuth(client_id, client_secret)
+            timeout = aiohttp.ClientTimeout(total=8)
+            async with session.post(
+                "https://accounts.spotify.com/api/token",
+                data={"grant_type": "client_credentials"},
+                auth=auth,
+                timeout=timeout,
+            ) as resp:
+                if resp.status != 200:
+                    return None
+                data = await resp.json()
+                self._token = data.get("access_token")
+                self._expires_at = now + float(data.get("expires_in", 3600))
+                return self._token
+
+    async def _api_get(self, path: str, params=None):
+        timeout = aiohttp.ClientTimeout(total=10)
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            token = await self._get_token(session)
+            if not token:
+                return None
+            headers = {"Authorization": f"Bearer {token}"}
+            async with session.get(f"https://api.spotify.com/v1{path}", params=params, headers=headers) as resp:
+                if resp.status != 200:
+                    return None
+                return await resp.json()
+
+    @staticmethod
+    def _track_to_pending(track: dict):
+        if not track or not track.get("name"):
+            return None
+        title = track["name"].strip()
+        artists = ", ".join(a["name"] for a in track.get("artists", []) if a.get("name"))
+        album = track.get("album") or {}
+        images = album.get("images") or []
+        artwork = images[0]["url"] if images else None
+        uri = (track.get("external_urls") or {}).get("spotify")
+        query = f"ytsearch:{title} {artists}".strip()
+        return PendingTrack(
+            title=title,
+            author=artists or "Unknown Artist",
+            search_query=query,
+            uri=uri,
+            length=track.get("duration_ms", 0),
+            artwork_url=artwork,
+            source_name="spotify",
+        )
+
+    async def resolve_url(self, query: str, limit: int = 100):
+        match = SPOTIFY_URL_RE.search(query.strip())
+        if not match or not self.enabled:
+            return None
+
+        kind, item_id = match.group(1), match.group(2)
+        limit = max(1, min(int(limit or 100), 500))
+        try:
+            if kind == "track":
+                data = await self._api_get(f"/tracks/{item_id}")
+                item = self._track_to_pending(data)
+                return ("track", [item] if item else [])
+
+            if kind == "playlist":
+                items = []
+                offset = 0
+                while len(items) < limit:
+                    page = await self._api_get(
+                        f"/playlists/{item_id}/tracks",
+                        params={"limit": min(100, limit - len(items)), "offset": offset},
+                    )
+                    if not page:
+                        break
+                    entries = page.get("items") or []
+                    if not entries:
+                        break
+                    for entry in entries:
+                        pending = self._track_to_pending(entry.get("track"))
+                        if pending:
+                            items.append(pending)
+                    if not page.get("next"):
+                        break
+                    offset += len(entries)
+                return ("playlist", items)
+
+            if kind == "album":
+                album = await self._api_get(f"/albums/{item_id}")
+                if not album:
+                    return ("playlist", [])
+                images = album.get("images") or []
+                artwork = images[0]["url"] if images else None
+                items = []
+                for t in (album.get("tracks") or {}).get("items") or []:
+                    t_copy = dict(t)
+                    t_copy["album"] = {"images": [{"url": artwork}]} if artwork else {}
+                    pending = self._track_to_pending(t_copy)
+                    if pending:
+                        items.append(pending)
+                return ("playlist", items)
+        except Exception:
+            return None
+        return None
+
+    async def search_canonical_query(self, text: str):
+        if not self.enabled:
+            return None
+        try:
+            data = await self._api_get("/search", params={"q": text, "type": "track", "limit": 1})
+            tracks = ((data or {}).get("tracks") or {}).get("items") or []
+            if not tracks:
+                return None
+            pending = self._track_to_pending(tracks[0])
+            return pending.search_query if pending else None
+        except Exception:
+            return None
+
+
+
+class MusicState:
+    def __init__(self):
+        self.queue = []
+        self.current = None
+        self.current_artwork = None
+        self.text_channel = None
+        self.panel_message = None
+        self.volume = 100
+        self.manual_stop = False
+        self.transitioning = False
+
+
+def get_state(guild_id):
+    if guild_id not in states:
+        states[guild_id] = MusicState()
+    return states[guild_id]
+
+
+def format_duration(milliseconds):
+    try:
+        total = max(0, int(milliseconds or 0) // 1000)
+    except (TypeError, ValueError):
+        return "Unknown"
+    hours, remainder = divmod(total, 3600)
+    minutes, seconds = divmod(remainder, 60)
+    if hours:
+        return f"{hours}:{minutes:02d}:{seconds:02d}"
+    return f"{minutes}:{seconds:02d}"
+
+
+def _parse_bool(value, default=False):
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        normalized = value.strip().lower()
+        if normalized in {"1", "true", "yes", "on", "https", "wss"}:
+            return True
+        if normalized in {"0", "false", "no", "off", "http", "ws", ""}:
+            return False
+    return default
+
+
+def resolve_lavalink_config():
+    node_cfg = getattr(config, "LAVALINK_NODE", None)
+    if not isinstance(node_cfg, dict):
+        node_cfg = {}
+
+    host = node_cfg.get("host") or getattr(config, "LAVALINK_HOST", None)
+    port = node_cfg.get("port") if node_cfg.get("port") is not None else getattr(config, "LAVALINK_PORT", None)
+    password = node_cfg.get("password") or getattr(config, "LAVALINK_PASSWORD", None)
+
+    if "secure" in node_cfg:
+        secure = _parse_bool(node_cfg.get("secure"), default=False)
+    else:
+        secure = _parse_bool(getattr(config, "LAVALINK_SECURE", False), default=False)
+
+    return host, port, password, secure
+
+
+def _is_spotify_track(track) -> bool:
+    uri = str(getattr(track, "uri", "") or "").lower()
+    source = str(getattr(track, "source_name", "") or "").lower()
+    return isinstance(track, PendingTrack) or "spotify.com" in uri or source == "spotify"
+
+
+class MusicControls(discord.ui.View):
+    def __init__(self, cog, guild_id, paused=False):
+        super().__init__(timeout=None)
+        self.cog = cog
+        self.guild_id = guild_id
+        self.paused = paused
+        self.sync_pause_button()
+
+    def sync_pause_button(self):
+        self.pause_resume.label = "Resume" if self.paused else "Pause"
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if not interaction.guild or interaction.guild.id != self.guild_id:
+            await interaction.response.send_message("This music panel belongs to another server.", ephemeral=True)
+            return False
+        if not interaction.user.voice:
+            await interaction.response.send_message("You must be in a voice channel to use the music controls.", ephemeral=True)
+            return False
+        vc = interaction.guild.voice_client
+        if not vc:
+            await interaction.response.send_message("I am not connected to a voice channel.", ephemeral=True)
+            return False
+        if interaction.user.voice.channel != vc.channel:
+            await interaction.response.send_message("You must be in my voice channel to use these controls.", ephemeral=True)
+            return False
+        return True
+
+    @discord.ui.button(label="Pause", emoji="⏸️", style=discord.ButtonStyle.secondary, row=0)
+    async def pause_resume(self, interaction: discord.Interaction, button: discord.ui.Button):
+        paused = await self.cog.toggle_track(interaction.guild)
+        self.paused = paused
+        self.sync_pause_button()
+        await interaction.response.defer()
+        await self.cog.update_panel(interaction.guild, self)
+
+    @discord.ui.button(label="Skip", emoji="⏭️", style=discord.ButtonStyle.secondary, row=0)
+    async def skip(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.defer()
+        await self.cog.skip_track(interaction.guild)
+
+    @discord.ui.button(label="Stop", emoji="⏹️", style=discord.ButtonStyle.secondary, row=0)
+    async def stop(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.defer()
+        await self.cog.stop_track(interaction.guild)
+
+    @discord.ui.button(label="Shuffle", emoji="🔀", style=discord.ButtonStyle.secondary, row=1)
+    async def shuffle(self, interaction: discord.Interaction, button: discord.ui.Button):
+        state = get_state(interaction.guild.id)
+        if len(state.queue) < 2:
+            return await interaction.response.send_message("Add at least 2 songs to shuffle the queue.", ephemeral=True)
+        random.shuffle(state.queue)
+        await interaction.response.send_message("🔀 Queue shuffled!", ephemeral=True)
+        await self.cog.update_panel(interaction.guild, self)
+
+    @discord.ui.button(label="Queue", emoji="📜", style=discord.ButtonStyle.secondary, row=1)
+    async def queue(self, interaction: discord.Interaction, button: discord.ui.Button):
+        state = get_state(interaction.guild.id)
+        if not state.queue:
+            text = "The queue is empty."
+        else:
+            lines = [f"**{i}.** {track.title}" for i, track in enumerate(state.queue[:20], 1)]
+            text = "**Queue**\n" + "\n".join(lines)
+            if len(state.queue) > 20:
+                text += f"\n…and {len(state.queue) - 20} more."
+        await interaction.response.send_message(text, ephemeral=True)
+
+    @discord.ui.button(label="10s+", emoji="⏩", style=discord.ButtonStyle.secondary, row=1)
+    async def forward_10(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.defer()
+        await self.cog.seek_track(interaction.guild, 10)
+
+    @discord.ui.button(label="10s-", emoji="⏪", style=discord.ButtonStyle.secondary, row=1)
+    async def back_10(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.defer()
+        await self.cog.seek_track(interaction.guild, -10)
+
+    @discord.ui.button(label="Vol +10", emoji="🔊", style=discord.ButtonStyle.secondary, row=2)
+    async def volume_up(self, interaction: discord.Interaction, button: discord.ui.Button):
+        volume = await self.cog.change_volume(interaction.guild, 10)
+        await interaction.response.defer()
+        await self.cog.update_panel(interaction.guild, self)
+
+    @discord.ui.button(label="Vol -10", emoji="🔉", style=discord.ButtonStyle.secondary, row=2)
+    async def volume_down(self, interaction: discord.Interaction, button: discord.ui.Button):
+        volume = await self.cog.change_volume(interaction.guild, -10)
+        await interaction.response.defer()
+        await self.cog.update_panel(interaction.guild, self)
+
+
+class Music(commands.Cog):
+    def __init__(self, bot):
+        self.bot = bot
+        self.artwork_cache = {}
+        self._resolve_cache = {}
+        self.spotify = SpotifyResolver()
+        self._lavalink_task = None
+        self._lavalink_connecting = False
+
+    async def cog_load(self):
+        self._lavalink_task = asyncio.create_task(self.setup_lavalink())
+
+    async def cog_unload(self):
+        if self._lavalink_task and not self._lavalink_task.done():
+            self._lavalink_task.cancel()
+
+    def _has_connected_node(self) -> bool:
+        for node in wavelink.Pool.nodes.values():
+            if getattr(node, "status", None) == wavelink.NodeStatus.CONNECTED:
+                return True
+        return False
+
+    async def _clear_pool_nodes(self):
+        for identifier in list(wavelink.Pool.nodes.keys()):
+            node = wavelink.Pool.nodes.pop(identifier, None)
+            if node is not None:
+                try:
+                    await node.close()
+                except Exception:
+                    pass
+
+    def schedule_lavalink_reconnect(self, delay: float = 5.0):
+        if self._lavalink_connecting:
+            return
+        if self._lavalink_task and not self._lavalink_task.done():
+            return
+
+        async def _delayed_setup():
+            await asyncio.sleep(delay)
+            await self.setup_lavalink(force=True)
+
+        self._lavalink_task = asyncio.create_task(_delayed_setup())
+
+    async def setup_lavalink(self, force: bool = False):
+        await self.bot.wait_until_ready()
+
+        if self._lavalink_connecting:
+            return
+        if not force and self._has_connected_node():
+            return
+
+        self._lavalink_connecting = True
+        host, port, password, secure = resolve_lavalink_config()
+
+        if not host or port is None or not password or password == "YOUR_LAVALINK_PASSWORD":
+            print("[LAVALINK] Missing LAVALINK_PASSWORD (or host/port) in Render Environment Variables / config.py")
+            self._lavalink_connecting = False
+            return
+
+        try:
+            port_int = int(port)
+        except (TypeError, ValueError):
+            print(f"[LAVALINK] Invalid port: {port!r}")
+            self._lavalink_connecting = False
+            return
+
+        scheme = "https" if secure else "http"
+        uri = f"{scheme}://{host}:{port_int}"
+        print(f"[LAVALINK] Connecting to {host}:{port_int} ({scheme.upper()}, secure={secure})")
+
+        try:
+            for attempt in range(1, 6):
+                try:
+                    await self._clear_pool_nodes()
+                    node = wavelink.Node(
+                        identifier="TorchliteNode",
+                        uri=uri,
+                        password=password,
+                    )
+                    await wavelink.Pool.connect(nodes=[node], client=self.bot)
+
+                    if wavelink.Pool.nodes:
+                        print("[LAVALINK] Node added to Wavelink pool.")
+                        return
+
+                    raise RuntimeError("Wavelink connected without registering a node")
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    print(
+                        f"[LAVALINK] Connection attempt {attempt}/5 failed: "
+                        f"{type(exc).__name__}: {exc}"
+                    )
+                    if attempt < 5:
+                        await asyncio.sleep(min(10 * attempt, 30))
+
+            print(
+                "[LAVALINK] Could not connect after 5 attempts. Check that the "
+                "Torchlite node is online, SSL/secure matches the server, the port "
+                "is correct, and the password matches."
+            )
+        finally:
+            self._lavalink_connecting = False
+
+    async def _resolve_spotify_once(self, track):
+        if not _is_spotify_track(track):
+            return track
+
+        title = str(getattr(track, "title", "") or "").strip()
+        author = str(getattr(track, "author", "") or "").strip()
+        query = f"{title} {author}".strip()
+        if not query:
+            return track
+
+        cache_key = query.lower()
+        if cache_key in self._resolve_cache:
+            return self._resolve_cache[cache_key]
+
+        try:
+            results = await wavelink.Playable.search(f"ytsearch:{query}")
+            if results:
+                resolved = results[0]
+                art = getattr(track, "artwork_url", None) or self.artwork_cache.get(str(getattr(track, "uri", "") or ""))
+                if art and not getattr(resolved, "artwork_url", None):
+                    setattr(resolved, "_fallback_artwork", art)
+                self._resolve_cache[cache_key] = resolved
+                return resolved
+        except Exception:
+            pass
+        return track
+
+    async def _resolve_pending_track(self, track):
+        if not isinstance(track, PendingTrack):
+            return await self._resolve_spotify_once(track)
+        cache_key = track.search_query.lower()
+        resolved = self._resolve_cache.get(cache_key)
+        if not resolved:
+            results = await wavelink.Playable.search(track.search_query)
+            if not results:
+                return None
+            resolved = results[0]
+            if track.artwork_url and not getattr(resolved, "artwork_url", None):
+                setattr(resolved, "_fallback_artwork", track.artwork_url)
+            self._resolve_cache[cache_key] = resolved
+        return resolved
+
+    async def _start_track(self, player, track, state, channel, allow_spotify_resolve=False):
+        target_track = track
+        if isinstance(track, PendingTrack):
+            resolved = await self._resolve_pending_track(track)
+            if resolved is None:
+                raise RuntimeError(f"Could not resolve track: {track.title}")
+            target_track = resolved
+        elif allow_spotify_resolve and _is_spotify_track(track):
+            target_track = await self._resolve_spotify_once(track)
+
+        state.current = target_track
+        state.current_artwork = getattr(target_track, "_fallback_artwork", None) or await self.get_artwork(target_track)
+        await player.play(target_track)
+        await player.set_volume(min(100, state.volume))
+        await self.send_now_playing(channel, target_track, state)
+
+    @commands.Cog.listener()
+    async def on_wavelink_node_ready(self, payload: wavelink.NodeReadyEventPayload):
+        print(f"Node {payload.node.identifier} READY!")
+
+    @commands.Cog.listener()
+    async def on_wavelink_node_closed(self, payload):
+        node = getattr(payload, "node", None)
+        identifier = getattr(node, "identifier", "TorchliteNode")
+        print(f"[LAVALINK] Node {identifier} closed; scheduling reconnect.")
+        if not self._has_connected_node():
+            self.schedule_lavalink_reconnect(delay=5.0)
+
+    @commands.Cog.listener()
+    async def on_wavelink_track_exception(self, payload):
+        player = getattr(payload, "player", None)
+        if not player or not player.guild:
+            return
+        state = get_state(player.guild.id)
+        if state.manual_stop or state.transitioning:
+            return
+        exception_text = str(getattr(payload, "exception", "") or "").lower()
+        if "mp3 frame not found" in exception_text:
+            await self._play_next_in_queue(player, state)
+            return
+        track = getattr(payload, "track", None)
+        if track and _is_spotify_track(track) and not getattr(track, "_spotify_retried", False):
+            setattr(track, "_spotify_retried", True)
+            state.transitioning = True
+            try:
+                await self._start_track(player, track, state, state.text_channel or player.guild.system_channel, allow_spotify_resolve=True)
+                return
+            except Exception:
+                pass
+            finally:
+                state.transitioning = False
+        await self._play_next_in_queue(player, state)
+
+    @commands.Cog.listener()
+    async def on_wavelink_track_end(self, payload: wavelink.TrackEndEventPayload):
+        player = payload.player
+        if not player or not player.guild:
+            return
+
+        state = get_state(player.guild.id)
+
+        if state.manual_stop:
+            state.manual_stop = False
+            return
+
+        if state.transitioning:
+            return
+
+        reason = str(getattr(payload, "reason", "") or "").lower()
+        track = getattr(payload, "track", None)
+        if reason == "loadfailed" and track and _is_spotify_track(track) and not getattr(track, "_spotify_retried", False):
+            setattr(track, "_spotify_retried", True)
+            state.transitioning = True
+            try:
+                await self._start_track(player, track, state, state.text_channel or player.guild.system_channel, allow_spotify_resolve=True)
+                return
+            except Exception:
+                pass
+            finally:
+                state.transitioning = False
+
+        await self._play_next_in_queue(player, state)
+
+    async def _play_next_in_queue(self, player, state):
+        if state.transitioning:
+            return
+        state.transitioning = True
+        try:
+            if not state.queue:
+                state.current = None
+                state.current_artwork = None
+                if state.panel_message:
+                    try:
+                        await state.panel_message.delete()
+                    except (discord.NotFound, discord.HTTPException):
+                        pass
+                state.panel_message = None
+                return
+
+            while state.queue:
+                track = state.queue.pop(0)
+                try:
+                    await self._start_track(
+                        player,
+                        track,
+                        state,
+                        state.text_channel or player.guild.system_channel,
+                        allow_spotify_resolve=isinstance(track, PendingTrack),
+                    )
+                    return
+                except Exception as exc:
+                    print(f"Skipping unresolvable track '{getattr(track, 'title', track)}': {exc}")
+            state.current = None
+            state.current_artwork = None
+        except Exception as e:
+            print(f"Auto-next track error: {e}")
+        finally:
+            state.transitioning = False
+
+    async def get_artwork(self, track):
+        artwork = getattr(track, "artwork_url", None)
+        if artwork:
+            return artwork
+
+        identifier = getattr(track, "identifier", None)
+        source = str(getattr(track, "source_name", "") or "").lower()
+        uri = str(getattr(track, "uri", "") or "")
+
+        if identifier and (source in {"youtube", "youtube music"} or "youtube.com" in uri or "youtu.be" in uri):
+            return f"https://i.ytimg.com/vi/{identifier}/hqdefault.jpg"
+
+        if "spotify.com" in uri:
+            cached = self.artwork_cache.get(uri)
+            if cached:
+                return cached
+            try:
+                url = "https://open.spotify.com/oembed?url=" + uri
+                timeout = aiohttp.ClientTimeout(total=5)
+                async with aiohttp.ClientSession(timeout=timeout) as session:
+                    async with session.get(url) as response:
+                        if response.status == 200:
+                            data = await response.json()
+                            image = data.get("thumbnail_url")
+                            if image:
+                                self.artwork_cache[uri] = image
+                                return image
+            except Exception:
+                pass
+
+        extra = getattr(track, "extras", None) or getattr(track, "extra", None)
+        if extra:
+            for key in ("artworkUrl", "artwork_url", "thumbnail", "thumbnailUrl", "image"):
+                image = extra.get(key) if hasattr(extra, "get") else None
+                if image:
+                    return image
+        return None
+
+    async def make_embed(self, track, state, paused=False, player=None):
+        title = str(getattr(track, "title", "Unknown Track"))
+        author = str(getattr(track, "author", "Unknown Artist") or "Unknown Artist")
+        length = int(getattr(track, "length", 0) or 0)
+        duration = format_duration(length)
+        position = max(0, int(getattr(player, "position", 0) or 0)) if player else 0
+        if length:
+            position = min(position, length)
+            progress = min(12, int((position / length) * 12))
+            bar = "━" * progress + "○" + "─" * (11 - progress)
+        else:
+            bar = "○────────────"
+        status = "Paused" if paused else "Playing"
+        color = discord.Color.from_rgb(174, 104, 230)
+        uri = getattr(track, "uri", None)
+        linked_title = f"[**{discord.utils.escape_markdown(title)}**]({uri})" if uri else f"**{discord.utils.escape_markdown(title)}**"
+        queue_count = len(state.queue)
+        queue_text = f"{queue_count} track(s) in queue" if queue_count else "The queue is empty"
+        embed = discord.Embed(
+            title="🌸  NOW PLAYING",
+            description=(
+                f"🎵  {linked_title}\n"
+                f"🎤  {discord.utils.escape_markdown(author)}\n"
+                f"👤  Requested by: **{discord.utils.escape_markdown(getattr(state, 'requester', 'Music listener'))}**\n\n"
+                f"⏱️ **{format_duration(position)}**  `{bar}`  **{duration}**\n"
+                f"🔊 **Volume:** {state.volume}%  •  🔁 **Loop:** Off  •  ✨ **Autoplay:** Off\n"
+                f"💿 **{queue_text}**"
+            ),
+            color=color,
+        )
+        artwork = state.current_artwork or await self.get_artwork(track)
+        if artwork:
+            embed.set_image(url=artwork)
+            state.current_artwork = artwork
+        embed.set_footer(text=f"GUN PARK  •  MUSIC PLAYER  •  {status.upper()}")
+        return embed
+
+    async def update_panel(self, guild, view=None):
+        state = get_state(guild.id)
+        if not state.current:
+            return
+
+        channel = state.text_channel
+        if not channel:
+            return
+
+        vc = guild.voice_client
+        paused = bool(getattr(vc, "paused", False)) if vc else False
+
+        if view is None:
+            view = MusicControls(self, guild.id, paused=paused)
+        else:
+            view.paused = paused
+            view.sync_pause_button()
+
+        embed = await self.make_embed(state.current, state, paused, vc)
+
+        old_message = state.panel_message
+        state.panel_message = None
+
+        if old_message:
+            try:
+                await old_message.delete()
+            except (discord.NotFound, discord.HTTPException):
+                pass
+
+        try:
+            state.panel_message = await channel.send(embed=embed, view=view)
+        except discord.HTTPException:
+            state.panel_message = None
+
+    async def send_queue_added(self, channel, track, count=1):
+        title = str(getattr(track, "title", "Unknown Track"))
+        author = str(getattr(track, "author", "Unknown Artist") or "Unknown Artist")
+        duration = format_duration(getattr(track, "length", 0))
+        embed = discord.Embed(
+            title="✦  ADDED TO QUEUE",
+            description=(
+                f"🎵  **{discord.utils.escape_markdown(title)}**\n"
+                f"🎤  {discord.utils.escape_markdown(author)}\n"
+                f"📍  Position: **{'Next' if count == 1 else 'Queue'}**  •  ⏱️ **{duration}**\n\n"
+                f"🌸  {'Added successfully' if count == 1 else f'{count} tracks added successfully'}"
+            ),
+            color=discord.Color.from_rgb(174, 104, 230),
+        )
+        artwork = await self.get_artwork(track)
+        if artwork:
+            embed.set_image(url=artwork)
+        embed.set_footer(text="GUN PARK  •  MUSIC PLAYER")
+        try:
+            message = await channel.send(embed=embed)
+            await asyncio.sleep(3)
+            await message.delete()
+        except (discord.NotFound, discord.HTTPException):
+            pass
+
+    async def send_now_playing(self, channel, track, state):
+        if channel is None:
+            return
+
+        vc = channel.guild.voice_client
+        paused = bool(getattr(vc, "paused", False)) if vc else False
+        embed = await self.make_embed(track, state, paused, vc)
+        view = MusicControls(self, channel.guild.id, paused=paused)
+
+        old_message = state.panel_message
+        state.panel_message = None
+
+        if old_message:
+            try:
+                await old_message.delete()
+            except (discord.NotFound, discord.HTTPException):
+                pass
+
+        try:
+            state.panel_message = await channel.send(embed=embed, view=view)
+        except discord.HTTPException:
+            state.panel_message = None
+
+    async def ensure_player(self, ctx):
+        if not ctx.author.voice:
+            await ctx.send("You must be in a voice channel!")
+            return None
+
+        vc = ctx.guild.voice_client
+        target = ctx.author.voice.channel
+        if vc:
+            if vc.channel != target:
+                try:
+                    await vc.move_to(target)
+                except Exception:
+                    await ctx.send("I cannot move to your voice channel.")
+                    return None
+            return vc
+
+        try:
+            return await target.connect(cls=wavelink.Player, self_deaf=True)
+        except Exception as e:
+            await ctx.send(f"Join error: `{e}`")
+            return None
+
+    @commands.hybrid_command(name="join")
+    async def join(self, ctx):
+        vc = await self.ensure_player(ctx)
+        if vc:
+            await ctx.send(f"Joined **{vc.channel.name}**.")
+
+    @commands.hybrid_command(name="leave", aliases=["disconnect", "dc"])
+    async def leave(self, ctx):
+        vc = ctx.guild.voice_client
+        if not vc:
+            return await ctx.send("I am not in a voice channel.")
+        state = get_state(ctx.guild.id)
+        state.queue.clear()
+        state.current = None
+        state.manual_stop = False
+        state.transitioning = False
+        state.current_artwork = None
+        if state.panel_message:
+            try:
+                await state.panel_message.delete()
+            except (discord.NotFound, discord.HTTPException):
+                pass
+        state.panel_message = None
+        await vc.disconnect()
+        await ctx.send("Left the voice channel and cleared the queue.")
+
+    @commands.hybrid_command(name="play", aliases=["p"])
+    async def play(self, ctx: commands.Context, *, query: str):
+        if not wavelink.Pool.nodes:
+            self.schedule_lavalink_reconnect(delay=0.5)
+            return await ctx.send("Lavalink pool is empty. Attempting to reconnect; please try again in a moment.")
+
+        vc = await self.ensure_player(ctx)
+        if not vc:
+            return
+
+        state = get_state(ctx.guild.id)
+        state.text_channel = ctx.channel
+        state.manual_stop = False
+        cleaned = query.strip()
+        try:
+            if SPOTIFY_URL_RE.search(cleaned):
+                limit = int(getattr(config, "SPOTIFY_PLAYLIST_LIMIT", 100) or 100)
+                sp_result = await self.spotify.resolve_url(cleaned, limit=limit)
+                if sp_result is not None:
+                    kind, items = sp_result
+                    if not items:
+                        return await ctx.send("No tracks found in that Spotify link.")
+                    if kind in {"playlist", "album"}:
+                        if not vc.current:
+                            first = items.pop(0)
+                            state.requester = ctx.author.display_name
+                            state.queue.extend(items)
+                            await self._start_track(vc, first, state, ctx.channel, allow_spotify_resolve=True)
+                        else:
+                            state.queue.extend(items)
+                            await self.send_queue_added(ctx.channel, items[0], len(items))
+                        return
+                    first = items[0]
+                    if not vc.current:
+                        state.requester = ctx.author.display_name
+                        await self._start_track(vc, first, state, ctx.channel, allow_spotify_resolve=True)
+                    else:
+                        state.queue.append(first)
+                        await self.send_queue_added(ctx.channel, first)
+                    return
+
+            if YOUTUBE_URL_RE.search(cleaned):
+                tracks = await wavelink.Playable.search(cleaned)
+            else:
+                canonical = await self.spotify.search_canonical_query(cleaned)
+                tracks = await wavelink.Playable.search(canonical or cleaned)
+                if not tracks and canonical:
+                    tracks = await wavelink.Playable.search(cleaned)
+
+            if not tracks:
+                return await ctx.send("No tracks found!")
+
+            if isinstance(tracks, wavelink.Playlist):
+                track_list = list(tracks.tracks)
+                if not track_list:
+                    return await ctx.send("No tracks found!")
+
+                if not vc.current:
+                    track = track_list.pop(0)
+                    state.requester = ctx.author.display_name
+                    state.queue.extend(track_list)
+                    await self._start_track(vc, track, state, ctx.channel, allow_spotify_resolve=False)
+                else:
+                    state.queue.extend(track_list)
+                    await self.send_queue_added(ctx.channel, track_list[0], len(track_list))
+                return
+
+            track = tracks[0]
+            if not vc.current:
+                state.requester = ctx.author.display_name
+                await self._start_track(vc, track, state, ctx.channel, allow_spotify_resolve=False)
+            else:
+                state.queue.append(track)
+                await self.send_queue_added(ctx.channel, track)
+        except Exception as e:
+            await ctx.send(f"Play Error: `{e}`")
+
+    @commands.hybrid_command(name="resume")
+    async def resume(self, ctx):
+        if not await self.ensure_player(ctx):
+            return
+        await self.resume_track(ctx.guild)
+        await self.update_panel(ctx.guild)
+        await ctx.send("Resumed.")
+
+    @commands.hybrid_command(name="pause")
+    async def pause(self, ctx):
+        if not await self.ensure_player(ctx):
+            return
+        await self.pause_track(ctx.guild)
+        await self.update_panel(ctx.guild)
+        await ctx.send("Paused.")
+
+    @commands.hybrid_command(name="toggle")
+    async def toggle(self, ctx):
+        if not await self.ensure_player(ctx):
+            return
+        paused = await self.toggle_track(ctx.guild)
+        await self.update_panel(ctx.guild)
+        await ctx.send("Paused." if paused else "Resumed.")
+
+    async def resume_track(self, guild):
+        vc = guild.voice_client
+        if vc:
+            await vc.pause(False)
+
+    async def pause_track(self, guild):
+        vc = guild.voice_client
+        if vc:
+            await vc.pause(True)
+
+    async def toggle_track(self, guild):
+        vc = guild.voice_client
+        if not vc:
+            return False
+        new_paused = not bool(vc.paused)
+        await vc.pause(new_paused)
+        return new_paused
+
+    async def skip_track(self, guild):
+        vc = guild.voice_client
+        if not vc:
+            return
+
+        state = get_state(guild.id)
+
+        if not state.queue:
+            state.current = None
+            state.current_artwork = None
+            state.manual_stop = True
+            try:
+                await vc.stop()
+            except Exception:
+                pass
+
+            if state.panel_message:
+                try:
+                    await state.panel_message.delete()
+                except (discord.NotFound, discord.HTTPException):
+                    pass
+            state.panel_message = None
+            return
+
+        state.transitioning = True
+        state.manual_stop = True
+
+        try:
+            await vc.stop()
+        except Exception:
+            pass
+
+        track = state.queue.pop(0)
+        state.manual_stop = False
+
+        try:
+            await self._start_track(vc, track, state, state.text_channel, allow_spotify_resolve=False)
+        finally:
+            state.transitioning = False
+
+    async def stop_track(self, guild):
+        vc = guild.voice_client
+        state = get_state(guild.id)
+
+        state.manual_stop = True
+        state.transitioning = False
+        state.current = None
+        state.current_artwork = None
+
+        if vc:
+            try:
+                await vc.stop()
+            except Exception:
+                pass
+
+        if state.panel_message:
+            try:
+                await state.panel_message.delete()
+            except (discord.NotFound, discord.HTTPException):
+                pass
+        state.panel_message = None
+
+    async def change_volume(self, guild, amount):
+        state = get_state(guild.id)
+        state.volume = max(0, min(200, state.volume + amount))
+        vc = guild.voice_client
+        if vc:
+            await vc.set_volume(min(100, state.volume))
+        return state.volume
+
+    async def seek_track(self, guild, seconds):
+        vc = guild.voice_client
+        if not vc:
+            return
+        position = max(0, int(getattr(vc, "position", 0) or 0) + seconds * 1000)
+        duration = getattr(getattr(vc, "current", None), "length", 0) or 0
+        if duration:
+            position = min(position, int(duration))
+        await vc.seek(position)
+
+    @commands.hybrid_command(name="skip")
+    async def skip(self, ctx):
+        if not await self.ensure_player(ctx):
+            return
+        await self.skip_track(ctx.guild)
+
+    @commands.hybrid_command(name="stop")
+    async def stop(self, ctx):
+        if not await self.ensure_player(ctx):
+            return
+        await self.stop_track(ctx.guild)
+
+    @commands.hybrid_command(name="queue", aliases=["q"])
+    async def queue_cmd(self, ctx):
+        state = get_state(ctx.guild.id)
+        if not state.queue:
+            return await ctx.send("The queue is empty.")
+        lines = [f"**{i}.** {track.title}" for i, track in enumerate(state.queue, 1)]
+        await ctx.send("**Queue**\n" + "\n".join(lines[:25]))
+
+    @commands.hybrid_command(name="vol", aliases=["volume"])
+    async def vol(self, ctx, amount: str = None):
+        if not await self.ensure_player(ctx):
+            return
+        state = get_state(ctx.guild.id)
+        if amount is None:
+            return await ctx.send(f"Current volume: **{state.volume}%**")
+        try:
+            if amount.startswith(("+", "-")):
+                change = int(amount)
+                state.volume = max(0, min(200, state.volume + change))
+            else:
+                state.volume = max(0, min(200, int(amount)))
+        except ValueError:
+            return await ctx.send("Use `!vol 100`, `!vol +10`, or `!vol -10`.")
+        await ctx.guild.voice_client.set_volume(min(100, state.volume))
+        await self.update_panel(ctx.guild)
+        await ctx.send(f"Volume: **{state.volume}%**")
+
+    @commands.hybrid_command(name="back10", aliases=["back", "seekback"])
+    async def back10(self, ctx):
+        if not await self.ensure_player(ctx):
+            return
+        await self.seek_track(ctx.guild, -10)
+
+    @commands.hybrid_command(name="forward10", aliases=["forward", "fwd10", "seekforward"])
+    async def forward10(self, ctx):
+        if not await self.ensure_player(ctx):
+            return
+        await self.seek_track(ctx.guild, 10)
+
+
+async def setup(bot):
+    await bot.add_cog(Music(bot))
