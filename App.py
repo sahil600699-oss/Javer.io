@@ -128,6 +128,7 @@ async def main():
             'cogs.utility',
             'cogs.vctracker',
             'cogs.gif',
+            'cogs.custom_role_commands',
             'cogs.msgtracker',
             'cogs.role',
             'cogs.kingdom',
